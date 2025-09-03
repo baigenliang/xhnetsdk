@@ -1,0 +1,1120 @@
+2025-08-26 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、读取线程池不再需要存储客户端的智能指针，属于多余的操作 ，删除  clientMap
+   boost::unordered_map<NETHANDLE, client_ptr > clientMap;  //用于判断客户端是否连接成功
+
+2、Client 获取连接状态，不需要锁住 
+    
+3、	线程池里面发送网络数据时，增加单次发送数据的网络超时，不能超过2秒，否则则进行删除操作，故意把网线会触发发送操作 
+   #ifdef OS_System_Windows
+	   else if (nSendRet == 0 || ((GetTickCount64() - tSendTimeout) >= 1000 * 2) || (nSendRet == SOCKET_ERROR && (WSAGetLastError() != 10035 && WSAGetLastError() != EWOULDBLOCK && WSAGetLastError() != EAGAIN)))
+   #else 
+	   else if (nSendRet == 0 || ((GetTickCount64() - tSendTimeout) >= 1000 * 2) || (nSendRet == -1 && (errno != EWOULDBLOCK && errno != EAGAIN)))
+   #endif									
+		{//断线、发送超时达2秒、或者错误 
+			//printf("------------------ 发送出错, nClient = %llu ，nSendRet = %d, WSAGetLastError() = %d ---------------\r\n", cli->get_id(), nSendRet, WSAGetLastError());
+			nSize = 0;
+			bSendErrorFlag = true;
+			break;
+		}
+
+2025-08-23 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、别的地方不需要执行close()函数，在CClient析构时执行close()即可
+
+2025-08-21 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、TCP的客户端client关闭函数close()，不能用连接标志作为是否关闭，因为有时候套接字生成了，但是可能存储连接失败，就会造成关闭不了 
+  1、close()函数由 m_closeflag.load() == false 来控制是否能关闭 
+	void client::close()
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+
+		if(m_closeflag.load() == false)
+		{
+	#ifdef OS_System_Windows
+		  closesocket(m_Socket);
+	#else 
+		  ::shutdown(m_Socket, SHUT_RDWR);
+		  ::close(m_Socket) ;
+	#endif
+		  m_closeflag.exchange(true);
+		  m_connectflag.exchange(false);
+		}
+	}
+ 2、只要设置连接成功，就需要设置尚未关闭 m_closeflag.exchange(false)
+	void client::SetConnect(bool bFlag)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+
+		m_closeflag.exchange(false);//尚未关闭
+		m_connectflag.exchange(bFlag);
+	}
+	   
+
+2025-08-18 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、udp套接字增加设置端口重用 
+ 	int32_t   nReUse = 1;
+	setsockopt(udpStruct->udpSocket, SOL_SOCKET, SO_REUSEADDR, (char*)&nReUse, static_cast<socklen_t>(sizeof(nReUse)));
+#ifndef OS_System_Windows
+	setsockopt(udpStruct->udpSocket, SOL_SOCKET, SO_REUSEPORT, (char*)&nReUse, static_cast<socklen_t>(sizeof(nReUse)));
+#endif 
+
+
+2025-08-16 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、返回的错误码更加规范 
+	int32_t CListenPool::Unlisten(NETHANDLE srvhandle)
+	{
+		if (bRunFlag.load() == false)
+			return e_libnet_err_clisocknotopen;
+
+		std::lock_guard<std::mutex> lock(threadLock);
+
+		ListenStructPtrMap::iterator it;
+		int                          nSize;
+		it = m_listenStructPtrMap.find(srvhandle);
+		if (it != m_listenStructPtrMap.end())
+		{
+	 
+
+			return e_libnet_err_noerror;
+		}
+		else
+			return e_libnet_err_invalidhandle;
+
+     } 
+ 
+2025-08-15 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、Windows平台发送出错，增加一个判断值 WSAGetLastError() != 10035，否则会造成服务器端主动断开连接，错误码 10035 
+   意思说发送缓冲区满，需要再次重发 
+#ifdef OS_System_Windows
+	   else if (nSendRet == 0 || (nSendRet == SOCKET_ERROR && (WSAGetLastError() != 10035 && WSAGetLastError() != EWOULDBLOCK && WSAGetLastError() != EAGAIN)))
+#else 
+	   else if (nSendRet == 0 || (nSendRet == -1 && (errno != EWOULDBLOCK && errno != EAGAIN)))
+#endif									
+		{//断线、或者错误 
+			//printf("------------------ 发送出错, nClient = %llu ，nSendRet = %d, WSAGetLastError() = %d ---------------\r\n", cli->get_id(), nSendRet, WSAGetLastError());
+
+2、发送缓冲区设置为 2 兆  ，即可 1024*1024*2 
+	//设置发送、接收缓冲区 
+	int  size = 1024 * 1024 * 2;
+	nSetRet = setsockopt(m_Socket, SOL_SOCKET, SO_RCVBUF, (char *)&size, sizeof(size));
+	nSetRet = setsockopt(m_Socket, SOL_SOCKET, SO_SNDBUF, (char *)&size, sizeof(size));
+			
+2025-08-14 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、在linux、arm平台汇报别的错误消息，但是尚未达到连接超时的时间，不能删除epoll检测
+   else
+   { 
+	   if (cli->m_nClientType == clientType_Connect && (GetTickCount64() - cli->nCreateTime >= 1000 * 8))
+	   {//在linux、arm平台汇报别的错误消息，但是尚未达到连接超时的时间，不能删除epoll检测
+		   bDeleteFlag = true;
+		   client_manager_singleton::get_mutable_instance().pop_client(cli->get_id());
+		  if(cli->m_fnconnect)
+			cli->m_fnconnect(cli->get_id(), 0, ntohs(cli->tAddr4.sin_port));
+	   }
+   }
+
+   if (bDeleteFlag == true)
+   {//从epoll移除，不再需要对该socket进行监测是否可写
+	   struct epoll_event  event;
+	   event.events = EPOLLOUT;
+	   event.data.u64 = cli->get_id();
+	   int nRet = epoll_ctl(epfd, EPOLL_CTL_DEL, cli->m_Socket, &event);
+
+	   //删除ID
+	   DeleteFromTask(cli->get_id());
+   }
+
+2、在 XHNetSDK_Write 函数中，如果尚未连接成功，不能删除client，否则会在连接状态中，发送数据时被删除client，造成不能通知连接超时事件
+	  LIBNET_API int32_t XHNetSDK_Write(NETHANDLE clihandle,
+		uint8_t* data,
+		uint32_t datasize,
+		uint8_t blocked)
+	{
+	 
+			if (cli->GetConnect() == true)
+				ret = cli->write(data, datasize, (0 != blocked) ? true : false);
+			else
+			{
+				//client_manager_singleton::get_mutable_instance().pop_client(clihandle); //删除改行，不能删除client  
+				return e_libnet_err_clisocknotopen;
+			}
+	 
+		return ret;
+	}
+
+3、tcp连接超时最大时长修改为 8 秒 
+	if (cli->GetConnect() == false && cli->m_nClientType == clientType_Connect && (GetTickCount64() - cli->nCreateTime >= 1000 * 8) )
+	
+
+4、在epoll检测线程池中，不能无限制等待，否则即使关闭epoll，线程也会僵死，
+	while (bRunFlag.load())
+	{
+		ret_num = epoll_wait(epfd[nCurrentThreadID], events[nCurrentThreadID], MaxEventCount, 1000);
+		if(ret_num > 0)
+		{
+		   .. 
+		}
+    }
+	
+5、接收、发送线程数量只用cpu数量的一半即可 	
+	CClientSendPool::CClientSendPool(int nThreadCount)
+	{
+		nThreadProcessCount.store(0);
+		nTrueNetThreadPoolCount = nThreadCount / 2 ;
+	
+	
+6、增加listen的socket套接字设置端口、地址重用 ，一定要在bind函数之前  
+	//设置地址、端口允许重用
+	int32_t   nReUse = 1;
+	setsockopt(m_Socket, SOL_SOCKET, SO_REUSEADDR, (char*)&nReUse, static_cast<socklen_t>(sizeof(nReUse)));
+#ifndef OS_System_Windows
+	setsockopt(m_Socket, SOL_SOCKET, SO_REUSEPORT, (char*)&nReUse, static_cast<socklen_t>(sizeof(nReUse)));
+#endif 
+
+	//设置不允许延时关闭
+	struct linger sLinger;
+	sLinger.l_onoff = 0;
+	sLinger.l_linger = 1;
+	nSetRet = setsockopt(m_Socket, SOL_SOCKET, SO_LINGER, (char *)&sLinger, sizeof(linger));
+
+	//设置发送、接收缓冲区 
+	int  size = 1024 * 1024 * 1;
+	nSetRet = setsockopt(m_Socket, SOL_SOCKET, SO_RCVBUF, (char *)&size, sizeof(size));
+	nSetRet = setsockopt(m_Socket, SOL_SOCKET, SO_SNDBUF, (char *)&size, sizeof(size));
+
+	//设置发送、接收超时 
+	struct timeval timeOut = { 3,0 };
+	socklen_t      timeOutLength = sizeof(timeOut);
+	nSetRet = setsockopt(m_Socket, SOL_SOCKET, SO_SNDTIMEO, (char *)&timeOut, timeOutLength);
+	nSetRet = setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeOut, timeOutLength);
+	
+2025-08-10-5 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、Linux平台运行要设置信号断裂不退出进程标志 ，否则在网络异常断开时进行发送数据会造成进程服务崩溃 
+	LIBNET_API int32_t XHNetSDK_Init(uint32_t ioccount,
+		uint32_t periocthread)
+	{
+		int32_t ret = e_libnet_err_noerror;
+	#ifdef OS_System_Windows
+		WSADATA wsaData;
+		ret = WSAStartup(0x0202, &wsaData);
+	#else
+		struct sigaction act, old_act;
+		std::memset(&act, 0, sizeof(act));
+		act.sa_handler = SIG_IGN;
+		::sigaction(SIGPIPE, &act, &old_act);	
+	#endif
+
+2025-08-07 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、压测几百路拉流时，手工瞬间断开稳定版本 
+
+2025-08-06 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、Linux平台运行不崩溃，但是卡死 
+
+2025-08-03 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、兼容Linux版本，运行正常，但是容易崩溃  
+
+2025-07-31 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、如果在发送时断裂，需要从发送链表中删除  DeleteFromTask(cli->nSendThreadOrder, cli->get_id());
+ 	while ((pData = breakFifo.pop(&nLength)) != NULL)
+	{
+		memcpy((unsigned char*)&nClientID, pData, sizeof(NETHANDLE));
+
+		client_ptr cli = client_manager_singleton::get_mutable_instance().get_client(nClientID);
+		if (cli != NULL)
+		{
+		  //从发送链表中移除
+		  DeleteFromTask(cli->nSendThreadOrder, cli->get_id());
+
+		  //从客户端链表中删除 
+		  client_manager_singleton::get_mutable_instance().pop_client(cli->get_id()); 
+		}
+
+		breakFifo.pop_front();
+	}
+
+2025-07-30 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、优化断裂通知模块
+	//执行断裂通知，并且删除 
+	while ((pData = breakFifo.pop(&nLength)) != NULL)
+	{
+		memcpy((unsigned char*)&nClientID, pData, sizeof(NETHANDLE));
+
+		client_ptr cli = client_manager_singleton::get_mutable_instance().get_client(nClientID);
+		if (cli != NULL)
+		{
+		  if (cli->m_fnclose)
+		  cli->m_fnclose(cli->get_server_id(), cli->get_id());
+		  client_manager_singleton::get_mutable_instance().pop_client(cli->get_id()); 
+		}
+
+		breakFifo.pop_front();
+	}
+
+2025-07-28 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、优化异步发送线程池里面的发送网络数据代码 
+ 	void CClientSendPool::ProcessFunc()
+	{
+		int nCurrentThreadID = GetThreadOrder();
+		bExitProcessThreadFlag[nCurrentThreadID] = false;
+		int      nSendRet;//发送返回值
+		int      nSize,i;
+		boost::unordered_map<NETHANDLE, client_ptr >::iterator it;
+
+		while (bRunFlag)
+		{
+			if (true)
+			{//为了锁的作用域
+				std::lock_guard<std::mutex> lock(threadLock[nCurrentThreadID]);
+				for (it = clientMap[nCurrentThreadID].begin(); it != clientMap[nCurrentThreadID].end(); it++ )
+				{
+					client_ptr cli = (*it).second;
+					if (cli)
+					{
+						nSize = cli->m_circularbuff.GetSize();
+						if (cli->nPopLength == cli->nSendPos && nSize > 0)
+						{//上一次发送完成
+							for (i = 0; i < nSize; i++)
+							{//只要该客户端有数据尚未发送，就一次性全部发送完毕 ，减少发送次数 
+								cli->pPopData = cli->m_circularbuff.pop(&cli->nPopLength);
+								if (cli->pPopData)
+								{
+									cli->nSendPos = 0;
+									cli->nSendLength = cli->nPopLength;
+
+									while (cli->nSendLength > 0)
+									{
+										nSendRet = send(cli->m_Socket, (char*)cli->pPopData + cli->nSendPos, cli->nSendLength, 0);
+
+										if (nSendRet > 0)
+										{//发送成功 
+											cli->nSendPos += nSendRet;
+											cli->nSendLength -= nSendRet;
+
+											//发送完毕,执行删除 
+											if (cli->nSendPos == cli->nPopLength)
+												cli->m_circularbuff.pop_front();
+											else
+											{//尚未发送完毕 
+											}
+										}
+										else if (nSendRet == 0 || (nSendRet == SOCKET_ERROR && (WSAGetLastError() != EWOULDBLOCK && WSAGetLastError() != EAGAIN)))
+										{//断线、或者错误 
+											if (cli->m_fnclose)
+												cli->m_fnclose(cli->get_server_id(), cli->get_id());
+
+											client_manager_singleton::get_mutable_instance().pop_client(cli->get_id());
+
+											break;
+										}
+									}//while (cli->nSendLength > 0)
+								}//if (cli->pPopData)
+							}//for (int i = 0; i < nSize; i++)
+						}//if (cli->nPopLength == cli->nSendPos && nSize > 0)
+					}
+				}
+			}
+
+			if (bRunFlag)
+			{
+				std::unique_lock<std::mutex> lck(mtx[nCurrentThreadID]);
+				cv[nCurrentThreadID].wait(lck);
+			}
+			else
+				break;
+		}
+		
+		bExitProcessThreadFlag[nCurrentThreadID] = true;
+	}
+
+2025-07-27 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、发送线程池在析构时，需要 notify_one(i) 通知所有线程，以便能彻底退出 
+	CClientSendPool::~CClientSendPool()
+	{
+		bRunFlag = false;
+		int i;
+		std::lock_guard<std::mutex> lock(threadLock[0]);
+	 
+		for ( i = 0; i < nTrueNetThreadPoolCount; i++)
+		{
+			notify_one(i);//通知所有线程 
+			while (!bExitProcessThreadFlag[i])
+				Sleep(50);
+	#ifdef  OS_System_Windows
+			CloseHandle(hProcessHandle[i]);
+	#endif 
+		}
+	}
+	
+2、调整顺序，先加入读取线程池、加入发送线程池后，再通知上层有客户端连接进来 	
+	//加入客户链表
+	client_manager_singleton::get_mutable_instance().push_client(cli);
+	//加入读取线程池 
+	clientReadPool->InsertIntoTask(cli->get_id());
+	//加入发送线程池
+	clientSendPool->InsertIntoTask(cli->get_id());
+
+	//通知上层有客户端连接进来
+	if (ptr->fnaccept)
+		ptr->fnaccept(ptr->srvhandle, cli->get_id(), (void*)&client_addr);	
+
+3、删除 CMediaFifo  connectResultFifo; 不需要用到 
+	  class CConnectCheckPool
+	  {
+		CMediaFifo         connectResultFifo;
+
+
+2025-07-26 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、增加异步发送线程池
+ 	void CClientSendPool::ProcessFunc()
+	{
+		int nCurrentThreadID = GetThreadOrder();
+		bExitProcessThreadFlag[nCurrentThreadID] = false;
+		uint64_t nClientID = 0 ;
+		int      ret_recv;
+		int      nSendRet;
+		bool     sendFlag;
+		boost::unordered_map<NETHANDLE, client_ptr >::iterator it;
+
+		while (bRunFlag)
+		{
+			if (true)
+			{//为了锁的作用域
+				std::lock_guard<std::mutex> lock(threadLock[nCurrentThreadID]);
+				for (it = clientMap[nCurrentThreadID].begin(); it != clientMap[nCurrentThreadID].end(); )
+				{
+					client_ptr cli = (*it).second;
+					if (cli)
+					{
+						sendFlag = false;
+						if (cli->nPopLength == cli->nSendPos && cli->m_circularbuff.GetSize() > 0)
+						{//上一次发送完成
+							cli->pPopData = cli->m_circularbuff.pop(&cli->nPopLength);
+							if (cli->pPopData)
+							{
+								sendFlag = true;
+								cli->nSendPos = 0;
+								cli->nSendLength = cli->nPopLength;
+								nSendRet = send(cli->m_Socket, (char*)cli->pPopData, cli->nPopLength, 0);
+							}
+						}
+						else
+						{//尚未发送完毕 
+							if (cli->pPopData && cli->nPopLength > 0 && cli->nSendLength > 0 && cli->nSendLength < cli->nPopLength)
+							{
+								sendFlag = true;
+								nSendRet = send(cli->m_Socket, (char*)cli->pPopData + cli->nSendPos, cli->nSendLength, 0);
+							}
+						}
+
+						if (sendFlag)
+						{//执行了发送操作 
+							if (nSendRet > 0)
+							{//发送成功 
+								cli->nSendPos += nSendRet;
+								cli->nSendLength -= nSendRet;
+
+								//发送完毕,执行删除 
+								if (cli->nSendPos == cli->nPopLength)
+									cli->m_circularbuff.pop_front();
+								else
+								{//尚未发送完毕 
+
+								}
+							}
+							else if (nSendRet == 0)
+							{//断线
+								if (cli->m_fnclose)
+									cli->m_fnclose(cli->get_server_id(), cli->get_id());
+
+								client_manager_singleton::get_mutable_instance().pop_client(cli->get_id());
+
+								clientMap[nCurrentThreadID].erase(it++);
+								continue;
+							}
+							else
+							{
+
+							}
+						}
+
+						it++;
+					}
+				}
+			}
+
+			if (bRunFlag)
+			{
+				//增加条件，全部发送完毕再执行锁定 
+				std::unique_lock<std::mutex> lck(mtx[nCurrentThreadID]);
+				cv[nCurrentThreadID].wait(lck);
+			}
+			else
+				break;
+		}
+		
+		bExitProcessThreadFlag[nCurrentThreadID] = true;
+	}
+	
+2、	当 nNeedToSendCount == 0 为不再需要发送，才挂起该线程 
+	if (nNeedToSendCount == 0)  
+	{
+		std::unique_lock<std::mutex> lck(mtx[nCurrentThreadID]);
+		cv[nCurrentThreadID].wait(lck);
+	}
+	
+3、异步发送断开、或者出错 		
+	else if (nSendRet == 0 || (nSendRet == SOCKET_ERROR && ( WSAGetLastError() != EWOULDBLOCK && WSAGetLastError() != EAGAIN ) ) )
+	{//断线、或者错误 
+		if (cli->m_fnclose)
+			cli->m_fnclose(cli->get_server_id(), cli->get_id());
+
+		client_manager_singleton::get_mutable_instance().pop_client(cli->get_id());
+
+		clientMap[nCurrentThreadID].erase(it++);
+		continue;
+	}
+		
+4、异步接收断开、或者出错
+	if (ret_recv == 0 || (ret_recv == SOCKET_ERROR && (WSAGetLastError() != EWOULDBLOCK && WSAGetLastError() != EAGAIN)))
+	{//连接断开 
+		DeleteFromTask(events[nCurrentThreadID][i].data.u64);
+
+		if(cli->m_fnclose)
+			cli->m_fnclose(cli->get_server_id(), cli->get_id());
+
+		//从发送线程池移除
+		clientSendPool->DeleteFromTask(cli->nSendThreadOrder, cli->get_id());
+
+		client_manager_singleton::get_mutable_instance().pop_client(events[nCurrentThreadID][i].data.u64);
+	}
+		
+2025-07-20 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、tcp方式的客户端读取数据回调时，把远端的sockaddr_in 网络地址信息回调给上层 
+	if (cli->m_fnread)
+   	  cli->m_fnread(0, events[nCurrentThreadID][i].data.u64, szRecvData, static_cast<uint32_t>(ret_recv), (void*)&cli->tAddr4);
+
+2025-07-19 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、为了放在上层直接把接收到的数据作为字符串使用，在接收数据的后面设置0x00
+   1)、TCP方式接收数据
+	ret_recv = ::recv(cli->m_Socket, (char*)szRecvData, 1024 * 1024 * 2 , 0);//接收数据
+	if (ret_recv > 0)//数据成功接收打印
+	{
+	  	if(ret_recv < 1024*1024*2)
+ 		  szRecvData[ret_recv] = 0x00;
+		  
+  2）、UDP方式接收数据 		  
+	ret_recv = recvfrom(ptr->udpSocket,(char*)udpData, 1024 * 64, 0, (sockaddr*)&client_addr, &addrLength);
+	if (ptr->fnread && ret_recv > 0)
+	{
+		if (ret_recv < 1024 * 64)
+			udpData[ret_recv] = 0x00;
+		ptr->fnread(0, events[nCurrentThreadID][i].data.u64, udpData, static_cast<uint32_t>(ret_recv),(void*)&client_addr);
+	}
+	
+2、连接成功后，是返回socket本地的端口号	
+   if (cli->m_fnconnect)
+   {
+	   getsockname(cli->m_Socket, (sockaddr*)&m_sockaddr_in, &nSize);
+	   cli->m_fnconnect(cli->get_id(), 1, ntohs(m_sockaddr_in.sin_port));
+   }
+
+				
+2025-07-17 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、判断连接超时的client，执行删除，通知连接失败
+	void  CConnectCheckPool::CheckTimeoutClient()
+	{
+		std::lock_guard<std::mutex> lock(threadLock);
+		boost::unordered_map<NETHANDLE, NETHANDLE >::iterator it; 
+		for (it = clientMap.begin(); it != clientMap.end();)
+		{
+			client_ptr cli = client_manager_singleton::get_mutable_instance().get_client((*it).second);
+			if (cli != NULL)
+			{
+				if (cli->m_connectflag.load() == false && cli->m_nClientType == clientType_Connect && (GetTickCount64() - cli->nCreateTime >= 1000 * 15) )
+				{
+					//从epoll里面移除socket,不再需要监测
+					struct epoll_event  event;
+					event.events = EPOLLOUT;
+					event.data.u64 = cli->get_id();
+					int nRet = epoll_ctl(epfd, EPOLL_CTL_DEL, cli->m_Socket, &event);
+	 
+					//先删除客户端
+					client_manager_singleton::get_mutable_instance().pop_client((*it).second);
+
+					//通知连接失败
+					cli->m_fnconnect(cli->get_id(), 0, ntohs(cli->tAddr4.sin_port));
+	 
+					//再删除ID
+					clientMap.erase(it ++);
+				}
+				else
+					it ++;
+			}
+			else
+				clientMap.erase(it++);
+		}
+	}
+
+2025-07-16 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、生成Listen结构智能指针对象时，不需要锁住 ，在插入map时锁住即可 
+	int32_t CListenPool::Listen(
+		int8_t* localip,
+		uint16_t localport,
+		NETHANDLE* srvhandle,
+		accept_callback fnaccept,
+		read_callback fnread,
+		close_callback fnclose,
+		uint8_t autoread,
+		bool bSSLFlag
+	)
+	{
+		*srvhandle = 0 ;
+
+		boost::shared_ptr<ListenStruct> listenStruct = boost::make_shared<ListenStruct>();
+		if (listenStruct == NULL)
+			return -1;
+	 
+        //插入map时锁住 
+		std::lock_guard<std::mutex> lock(threadLock);
+
+		std::pair<boost::unordered_map<NETHANDLE, ListenStructPtr>::iterator, bool> ret =
+			m_listenStructPtrMap.insert(std::make_pair(listenStruct->srvhandle, listenStruct));
+
+		nProcThreadOrder.add(1);
+
+		*srvhandle = listenStruct->srvhandle ;
+
+		//printf("svrHandle = %d, Socket = %d \r\n", listenStruct->srvhandle, listenStruct->svrSocket);
+
+		return 0;
+	}
+	
+2、创建Udp对象UdpStruct时也不需要锁住，在插入 map 时锁住即可 
+	int32_t CUdpPool::BuildUdp(
+		int8_t* localip,
+		uint16_t localport,
+		void* bindaddr,
+		NETHANDLE* srvhandle,
+		read_callback fnread,
+		uint8_t autoread
+	)
+	{
+		*srvhandle = 0 ;
+
+		boost::shared_ptr<UdpStruct> udpStruct = boost::make_shared<UdpStruct>();
+		if (udpStruct == NULL)
+			return -1;
+  
+		std::lock_guard<std::mutex> lock(threadLock);
+		std::pair<boost::unordered_map<NETHANDLE, UdpStructPtr>::iterator, bool> ret = m_UdpStructPtrMap.insert(std::make_pair(udpStruct->srvhandle, udpStruct));
+
+		nProcThreadOrder.add(1);
+
+		*srvhandle = udpStruct->srvhandle ;
+
+		//printf("svrHandle = %d, Socket = %d \r\n", UdpStruct->srvhandle, UdpStruct->svrSocket);
+
+		return 0;
+	}
+
+2025-07-12 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、优化 Listen 退出所有 Listen 
+	void CListenPool::ExitListen()
+	{
+		std::lock_guard<std::mutex> lock(threadLock);
+
+		//关闭 accept 以防外部没有调用 UnListen() 函数 
+		ListenStructPtrMap::iterator it;
+		int nSize = 0 ;
+		for (it = m_listenStructPtrMap.begin(); it != m_listenStructPtrMap.end();)
+		{
+			//删除所有连接 
+			nSize = (*it).second->clientIDList.size();
+			for (int i = 0; i < nSize; i++)
+			{//执行关闭accept接入进来所有的连接SOCKET 
+				client_manager_singleton::get_mutable_instance().pop_client((*it).second->clientIDList[i]);
+			}
+
+			//关闭accept的Socket套接字 
+			closesocket((*it).second->svrSocket);
+
+			m_listenStructPtrMap.erase(it++);
+		}
+
+		//关闭所有epoll , 并且等待退出所有线程 
+		bRunFlag = false;
+		for (int i = 0; i < nTrueNetThreadPoolCount; i++)
+		{
+			if (epfd[i] != NULL)
+				epoll_close(epfd[i]);
+			while (!bExitProcessThreadFlag[i])
+			  Sleep(100);
+		}
+		bRunFlag = false;
+	}
+
+2、Listen结构不再需要记录 listen的Socket生成的socket ,因为生成的socket都投递到client里面，在UnListen函数中
+   直接删除 svrHandle 等于 该 Listen 的client 即可 
+   1)、在结构中删除 clientIDList 
+	struct ListenStruct
+	{
+	   vector<uint64_t>  clientIDList;
+
+   2）在 UnListen 删除中删除 执行关闭accept接入进来所有的连接SOCKET 
+	int32_t CListenPool::Unlisten(NETHANDLE srvhandle)
+	{
+		std::lock_guard<std::mutex> lock(threadLock);
+
+		ListenStructPtrMap::iterator it;
+		int                          nSize;
+		it = m_listenStructPtrMap.find(srvhandle);
+		if (it != m_listenStructPtrMap.end())
+		{
+			//执行关闭accept接入进来所有的连接SOCKET 
+			client_manager_singleton::get_mutable_instance().pop_server_clients((*it).second->srvhandle);
+
+3、增加udp的接收、发送 功能 
+	LIBNET_API int32_t XHNetSDK_BuildUdp(int8_t* localip,
+		uint16_t localport,
+		void* bindaddr,
+		NETHANDLE* udphandle,
+		read_callback fnread,
+		uint8_t autoread)
+	{
+		int32_t ret = e_libnet_err_noerror;
+
+		ret = udpPool->BuildUdp(localip, localport, bindaddr, udphandle, fnread, autoread);
+
+		return ret;
+	}
+
+	LIBNET_API int32_t XHNetSDK_DestoryUdp(NETHANDLE udphandle)
+	{
+		int32_t ret = e_libnet_err_noerror;
+
+		ret = udpPool->DestoryUdp(udphandle);
+
+		return ret;
+	}
+
+	LIBNET_API int32_t XHNetSDK_Sendto(NETHANDLE udphandle,
+		uint8_t* data,
+		uint32_t datasize,
+		void* remoteaddress)
+	{
+		int32_t ret = e_libnet_err_noerror;
+
+		ret = udpPool->Sendto(udphandle, data, datasize, remoteaddress);
+
+		return ret;
+	}
+	
+4、在删除 Listen 对象时 ，需要把 listen 的socket 从 epoll 移除 	
+	int32_t CListenPool::Unlisten(NETHANDLE srvhandle)
+	{
+		std::lock_guard<std::mutex> lock(threadLock);
+
+		ListenStructPtrMap::iterator it;
+		int                          nSize;
+		it = m_listenStructPtrMap.find(srvhandle);
+		if (it != m_listenStructPtrMap.end())
+		{
+			//把 accept 的socket 从 epoll 里面移除 
+			struct epoll_event  event;
+			event.events        = EPOLLIN;
+			event.data.u64      = (*it).second->srvhandle;
+			int nRet = epoll_ctl(epfd[(*it).second->nProcThreadOrder], EPOLL_CTL_DEL, (*it).second->svrSocket, &event);
+
+
+2025-07-09 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、客户端读取网络数据是，不再传入SOKET ,而是传入 自增ID ，存放在 u64 字段中 
+   1、投递自增ID ，存放在 u64 event.data.u64 = cli->get_id();
+		bool CClientReadPool::InsertIntoTask(uint64_t nClientID)
+		{
+			std::lock_guard<std::mutex> lock(threadLock);
+   
+			client_ptr cli = client_manager_singleton::get_mutable_instance().get_client(nClientID);
+			if (cli)
+			{
+				clientMap.insert(std::make_pair(nClientID, cli));
+
+				struct epoll_event  event;//对event结构体进行属性填充
+				event.events  = EPOLLIN;
+				event.data.u64 = cli->get_id();
+				cli->nThreadOrder = nThreadThread;
+				ret = epoll_ctl(epfd[nThreadThread], EPOLL_CTL_ADD, cli->m_Socket, &event);
+
+   2、网络数据到达根据 u64 查找到客户端的智能指针 get_client(events[nCurrentThreadID][i].data.u64);
+		for (i = 0; i < ret_num; i++) 
+		{
+			client_ptr cli = client_manager_singleton::get_mutable_instance().get_client(events[nCurrentThreadID][i].data.u64);
+			if (cli == NULL)
+				continue;
+
+			ret_recv = ::recv(cli->m_Socket, (char*)szRecvData, 1024 * 1024 * 2 , 0);//接收数据
+			if (ret_recv > 0)//数据成功接收打印
+			{
+				if (cli->m_fnread)
+					cli->m_fnread(0, events[nCurrentThreadID][i].data.u64, szRecvData, static_cast<uint32_t>(ret_recv), NULL);
+			}
+			else
+			{//客户端断开连接
+				if (ret_recv == 0 || GetLastError() != WSAEWOULDBLOCK)
+				{//连接断开 
+					DeleteFromTask(events[nCurrentThreadID][i].data.u64);
+
+					if(cli->m_fnclose)
+						cli->m_fnclose(cli->get_server_id(), cli->get_id());
+
+					client_manager_singleton::get_mutable_instance().pop_client(events[nCurrentThreadID][i].data.u64);
+				}
+
+				continue ;//继续执行下一层
+			}
+
+
+2025-07-07 【重大BUG优化：往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd 】
+1、往epoll加入SOCKET时 ，改成传入自增的ID ,不要传入socket的fd  
+	struct epoll_event  event; 
+	event.events = EPOLLIN;
+	event.data.u64 = listenStruct->srvhandle;
+	nret = epoll_ctl(epfd[listenStruct->nProcThreadOrder], EPOLL_CTL_ADD, listenStruct->svrSocket, &event);
+
+2、优化Accept类文件 
+   1）、直接采用Accept套接字作为map的key 
+		std::pair<boost::unordered_map<NETHANDLE, ListenStructPtr>::iterator, bool> ret =
+			m_listenStructPtrMap.insert(std::make_pair(listenStruct->svrSocket, listenStruct));
+
+   2）、直接采用 epoll返回的socket进行查找accept结构对象
+			ListenStructPtr CListenPool::GetPtrByAcceptSocket(int aCceptSocket)
+			{
+				std::lock_guard<std::mutex> lock(threadLock);
+
+				ListenStructPtrMap::iterator it;
+				it = m_listenStructPtrMap.find(aCceptSocket);
+				if (it != m_listenStructPtrMap.end())
+				{
+					return (*it).second ; 
+				}
+				else
+					return NULL ;
+			}
+    
+			ListenStructPtr ptr = GetPtrByAcceptSocket(events[nCurrentThreadID][i].data.fd);
+			if (ptr == NULL)
+			{
+				closesocket(cfd);
+				continue;
+			}
+			
+3、发送出错后，直接删除即可，不需要在这里进行回调关闭事件，否则造成卡死 ，在读取线程已经进行了onclose事件回调 
+	if (!ec)
+	{
+		return e_libnet_err_noerror;
+	}
+	else
+	{
+		close();
+		client_manager_singleton::get_mutable_instance().pop_client(get_id());
+		return e_libnet_err_cliwritedata;
+	}  
+		
+	
+2025-07-06
+1、增加多epoll接入客户端后，创建 client类进行读取网络数据 
+	while (bRunFlag)
+	{
+		ret_num = epoll_wait(epfd[nCurrentThreadID], events[nCurrentThreadID], MaxEventCount, -1);
+		if (ret_num > 0)
+		{
+			for (i = 0; i < ret_num; i++)//遍历是哪种事件到来
+			{
+ 				cfd = accept(events[nCurrentThreadID][i].data.fd, (sockaddr*)&client_addr, &addrLength);
+				if (cfd == -1)
+				{
+ 					continue;
+				}
+
+				ret = setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, (char *)&size, sizeof(size));
+				ret = setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, (char *)&size, sizeof(size));
+				ret = ioctlsocket(cfd, FIONBIO, &iMode);
+				ListenStructPtr ptr = GetPtrBySocket(events[nCurrentThreadID][i].data.fd);
+				if (ptr == NULL)
+				{
+					closesocket(cfd);
+					continue;
+				}
+
+				client_ptr cli = client_manager_singleton::get_mutable_instance().malloc_client(ptr->srvhandle, ptr->fnread, ptr->fnclose, (0 != ptr->autoread) ? true : false, ptr->bSSLFlag, clientType_Accept, ptr->fnaccept);
+				if (cli)
+				{
+					cli->m_fnread  = ptr->fnread;
+					cli->m_fnclose = ptr->fnclose;
+					cli->m_Socket  = cfd;
+					cli->m_id      = cfd; //用套接字代替客户端的nClient ,否则 读取数据返回的是SOCKET ,不方便查找 nClient 
+					memcpy((char*)&cli->tAddr4, (char*)&client_addr, sizeof(client_addr));
+					cli->m_connectflag.exchange(true);
+  
+ 					client_manager_singleton::get_mutable_instance().push_client(cli);//加入成功
+					if (ptr->fnaccept)
+						ptr->fnaccept(ptr->srvhandle, cli->get_id(), (void*)&client_addr);
+ 					clientReadPool->InsertIntoTask(cli->get_id());
+     			}
+			}
+		}
+		else
+			Sleep(5);
+  	}
+
+2、完善 UnListen 函数 
+	int32_t CListenPool::Unlisten(NETHANDLE srvhandle)
+	{
+		std::lock_guard<std::mutex> lock(threadLock);
+
+		ListenStructPtrMap::iterator it;
+		int                          nSize;
+		it = m_listenStructPtrMap.find(srvhandle);
+		if (it != m_listenStructPtrMap.end())
+		{
+			//删除所有连接 
+			nSize = (*it).second->clientSocketList.size();
+			for (int i = 0; i < nSize; i++)
+			{
+				if (client_manager_singleton::get_mutable_instance().pop_client((*it).second->clientSocketList[i]))
+				{
+					(*it).second->fnclose((*it).second->srvhandle, (*it).second->clientSocketList[i]);
+				}
+			}
+
+			//关闭listen
+			closesocket((*it).second->svrSocket);
+
+			m_listenStructPtrMap.erase(it);
+		}
+		else
+			return -2;
+	}
+
+2025-07-05
+1、增加Listen 类文件
+	CListenPool::CListenPool(int nThreadCount)
+	{
+		nProcThreadOrder = 0;
+		nThreadProcessCount = 0;
+		nTrueNetThreadPoolCount = nThreadCount;
+		if (nThreadCount > MaxListenThreadCount)
+			nTrueNetThreadPoolCount = MaxListenThreadCount;
+
+		if (nThreadCount <= 0)
+			nTrueNetThreadPoolCount = 64 ;
+	 
+		nGetCurrentThreadOrder = 0;
+		unsigned long dwThread;
+		bRunFlag = true;
+		for (int i = 0; i < nTrueNetThreadPoolCount; i++)
+		{
+	#ifdef OS_System_Windows
+			hProcessHandle[i] = ::CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)OnProcessThread, (LPVOID)this, 0, &dwThread);
+	#else
+			pthread_create(&hProcessHandle[i], NULL, OnProcessThread, (void*)this);
+	#endif
+		}
+	} 
+
+
+2025-02-15 
+1、先连接再把client 加入智能指针map   
+ client_ptr cli = client_manager_singleton::get_mutable_instance().malloc_client(INVALID_NETHANDLE, fnread, fnclose, (0 != autoread) ? true : false, bSSLFlag, clientType_Connect, NULL);
+		if (cli)
+		{
+				ret = cli->connect(remoteip, remoteport, localip, locaport, (0 != blocked), fnconnect, timeout);
+				if (e_libnet_err_noerror == ret)
+				{
+					*clihandle = cli->get_id();
+					if (client_manager_singleton::get_mutable_instance().push_client(cli))
+					{
+ 						connectCheckPool->InsertIntoTask(cli->get_id());
+  					}
+					else
+					{
+						cli->close();
+						ret = e_libnet_err_climanage;
+					}
+ 				}
+				else
+				{
+					client_manager_singleton::get_mutable_instance().pop_client(cli->get_id());
+				}
+ 		}
+		else
+		{
+			ret = e_libnet_err_clicreate;
+		}
+
+2、网络断线通知 
+	if (ret_recv == 0 || GetLastError() != WSAEWOULDBLOCK)
+	{//连接断开 
+		DeleteFromTask(events[nCurrentThreadID][i].data.fd);
+
+		client_ptr  clientPtr = client_manager_singleton::get_mutable_instance().get_client(events[nCurrentThreadID][i].data.fd);
+		if (clientPtr != NULL)
+		{
+			if(clientPtr->m_fnclose)
+			  clientPtr->m_fnclose(clientPtr->get_server_id(), clientPtr->get_id());
+		}
+
+		client_manager_singleton::get_mutable_instance().pop_client(events[nCurrentThreadID][i].data.fd);
+	}
+2025-02-13
+1、客户端连接成功、失败通知优化，防止消息通知造成SDK卡死问题 
+	while ((pData = connectResultFifo.pop(&nLength)) != NULL)
+	{
+		if (nLength == sizeof(resultNote))
+		{
+			memcpy((unsigned char*)&resultNote, pData, nLength);
+
+			client_ptr  clientPtr = GetClientByID(resultNote.nClient);
+			if (clientPtr != NULL)
+			{
+				if (resultNote.bConnectFlag)
+					clientPtr->m_fnconnect(clientPtr->get_id(), 1, 554);
+				else
+				{
+					clientPtr->m_fnconnect(clientPtr->get_id(), 0, 554);
+					client_manager_singleton::get_mutable_instance().pop_client(resultNote.nClient);
+				}
+
+				DeleteFromTask(resultNote.nClient);
+			}
+		}
+
+		connectResultFifo.pop_front();
+	}
+		
+2025-02-12
+1、修正当读取到网络数据时，回调数据需要根据SOCKET查找出nClient 。
+	ret_recv = ::recv(events[nCurrentThreadID][i].data.fd, (char*)szRecvData, 1024 * 1024, 0);//接收数据
+	if (ret_recv > 0)//数据成功接收打印
+	{
+		//szRecvData[ret_recv] = 0x00;
+		//printf("==================================fd = %d ,  clientParam[nCurrentThreadID][i].nClient = %lld ,ret_num = %d, i = %d,prt = %X ,ret_recv = %s \r\n", events[nCurrentThreadID][i].data.fd, clientParam[nCurrentThreadID][i].nClient,ret_num,i, events[nCurrentThreadID][i].data.ptr, szRecvData);
+
+		//暂时采用 GetClientIDBySocket(nCurrentThreadID,events[nCurrentThreadID][i].data.fd) 根据SOCKET 查找到 nClient 的方法，只是演示 wepoll 测试成功，这样查找方法效率不高 
+		if (clientParam[nCurrentThreadID][i].fnread)
+		  clientParam[nCurrentThreadID][i].fnread(0, GetClientIDBySocket(nCurrentThreadID,events[nCurrentThreadID][i].data.fd), szRecvData, static_cast<uint32_t>(ret_recv), NULL);
+	}
+
+2、修正读取网络数据类在析构时需要关闭wepoll对象 epoll_close(epfd[i]); 
+	CClientReadPool::~CClientReadPool()
+	{
+		bRunFlag = false;
+		int i;
+		std::lock_guard<std::mutex> lock(threadLock);
+	 
+		for ( i = 0; i < nTrueNetThreadPoolCount; i++)
+		{
+			epoll_close(epfd[i]);
+			while (!bExitProcessThreadFlag[i])
+				Sleep(50);
+	#ifdef  OS_System_Windows
+			CloseHandle(hProcessHandle[i]);
+	#endif 
+		}
+	}	
+
+3、完成网络删除函数 
+	LIBNET_API int32_t XHNetSDK_Disconnect(NETHANDLE clihandle)
+	{
+		int32_t ret = e_libnet_err_noerror;
+
+		if (INVALID_NETHANDLE == clihandle)
+		{
+			ret = e_libnet_err_invalidparam;
+		}
+		else
+		{
+			if (!client_manager_singleton::get_mutable_instance().pop_client(clihandle))
+			{
+				ret = e_libnet_err_invalidhandle;
+			}
+
+			clientReadPool->DeleteFromTask(clihandle);
+		}
+
+		return ret;
+	}
+	
+2025-01-12
+1、增加读取网络数据  
+	while (bRunFlag)
+	{
+		ret_num = epoll_wait(epfd[nCurrentThreadID], events[nCurrentThreadID], MaxEventCount, -1);
+		if (ret_num > 0)
+		{
+			for (i = 0; i < ret_num; i++)//遍历是哪种事件到来
+			{
+				ret_recv = recv(events[nCurrentThreadID][i].data.fd,(char*)szRecvData, 1024*1024, 0);//接收数据
+                if (ret_recv > 0)//数据成功接收打印
+				{
+					if(clientParam[nCurrentThreadID][i].fnread)
+						clientParam[nCurrentThreadID][i].fnread(0, clientParam[nCurrentThreadID][i].nClient, szRecvData, static_cast<uint32_t>(ret_recv), NULL);
+  				}
+				else if (ret_recv == 0 || ret_recv == -1 )//客户端断开连接
+				{
+					nClientID = GetClientIDBySocket(nCurrentThreadID, events[nCurrentThreadID][i].data.fd);
+					DeleteFromTask(nClientID);
+					client_manager_singleton::get_mutable_instance().pop_client(nClientID);
+
+					continue;//继续执行下一层
+				}
+			}
+		}
+		else
+			Sleep(2);
+  	}
+	
+2025-01-10
+1、增加连接成功、连接失败判断 
+	void   CConnectCheckPool::CheckConenctTask()
+	{
+		std::lock_guard<std::mutex> lock(threadLock);
+		boost::unordered_map<NETHANDLE, client_ptr >::iterator it; 
+
+		int           nRet;
+		timeval       timeout;
+		fd_set        writeSet;
+
+		for (it = clientMap.begin(); it != clientMap.end(); )
+		{
+			client_ptr   cli = (*it).second ;
+			if (cli->m_connectflag.load() == false)
+			{
+			   FD_ZERO(&writeSet);
+			   FD_SET(cli->m_Socket, &writeSet);
+			   timeout.tv_sec  = 0;//默认5秒
+			   timeout.tv_usec = 300000;
+			   nRet = select(0, 0, &writeSet, 0, &timeout);
+			   if (nRet <= 0)
+			   {//连接失败
+				   if ((GetTickCount64() - cli->nCreateTime) >= 5000)
+				   {
+					   cli->m_fnconnect(cli->get_id(), 0, 554);
+					   clientMap.erase(it++);
+					   client_manager_singleton::get_mutable_instance().pop_client(cli->get_id());
+					   continue;
+				   }
+			   }
+			   else
+			   {//连接成功 
+				   cli->m_connectflag.exchange(true);
+				   cli->m_fnconnect(cli->get_id(), 1,554);
+
+				   clientMap.erase(it++);
+				   continue;
+			   }
+			}
+
+			it ++;
+		}
+	}
+
+2025-01-09
+1、自研网络库刚刚创建 
